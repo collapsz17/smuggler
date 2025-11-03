@@ -38,21 +38,56 @@ from lib.colorama import Fore, Style
 from urllib.parse import urlparse
 
 class Desyncr():
-	def __init__(self, configfile, smhost, smport=443, url="", method="POST", endpoint="/",  SSLFlag=False, logh=None, smargs=None):
+	def __init__(self, configfile, smhost, smport=443, url="", method="POST", endpoint="/",  SSLFlag=False, logh=None, vhost="", timeout=5.0, quiet=False, exit_early=False, nocolor=False):
+		global NOCOLOR
+		NOCOLOR = nocolor
 		self._configfile = configfile
 		self._host = smhost
 		self._port = smport
 		self._method = method
 		self._endpoint = endpoint
-		self._vhost = smargs.vhost
+		self._vhost = vhost
 		self._url = url
-		self._timeout = float(smargs.timeout)
+		self._timeout = timeout
 		self.ssl_flag = SSLFlag
 		self._logh = logh
-		self._quiet = smargs.quiet
-		self._exit_early = smargs.exit_early
+		self._quiet = quiet
+		self._exit_early = exit_early
 		self._attempts = 0
 		self._cookies = []
+
+	def _calibrate_timeout(self):
+		print_info("Calibrating timeout...")
+		times = []
+		for _ in range(3):
+			try:
+				web = EasySSL(self.ssl_flag)
+				web.connect(self._host, self._port, self._timeout)
+				p = Payload()
+				p.host = self._host
+				p.method = "GET"
+				p.endpoint = self._endpoint
+				p.header = "__METHOD__ __ENDPOINT__?cb=__RANDOM__ HTTP/1.1\r\nHost: __HOST__\r\n\r\n"
+				p.body = ""
+				start_time = datetime.now()
+				web.send(str(p).encode())
+				web.recv_nb(self._timeout)
+				end_time = datetime.now()
+				web.close()
+				delta = end_time - start_time
+				times.append(delta.total_seconds())
+			except Exception:
+				# Ignore errors during calibration
+				pass
+
+		if times:
+			avg_time = sum(times) / len(times)
+			calibrated_timeout = avg_time + 3  # Add a 3-second buffer
+			self._timeout = round(calibrated_timeout, 2)
+			print_info("Calibrated timeout set to: %s seconds" % (Fore.CYAN + str(self._timeout) + Fore.MAGENTA))
+		else:
+			print_info("Calibration failed. Using default timeout: %s seconds" % (Fore.CYAN + str(self._timeout) + Fore.MAGENTA))
+
 
 	def _test(self, payload_obj):
 		try:
@@ -128,6 +163,8 @@ class Desyncr():
 		RN = "\r\n"
 		mutations = {}
 		
+		self._calibrate_timeout()
+
 		if not self._get_cookies():
 			return
 			
@@ -231,91 +268,71 @@ class Desyncr():
 			with open(fname, 'wb') as file:
 				file.write(bytes(str(payload),'utf-8'))
 
-		# First lets test TECL
+		def get_status_code(response_text):
+			if response_text is None:
+				return "ERR"
+			match = re.search(r"HTTP/\d\.\d\s(\d{3})", response_text)
+			if match:
+				return match.group(1)
+			return "???"
+
+		# --- TECL TEST ---
 		pretty_print(name, "Checking TECL...")
-		start_time = time.time()
-		tecl_res = self._check_tecl(te_payload, 0)
-		tecl_time = time.time()-start_time
+		tecl_res = self._check_tecl(te_payload, 0) # Attack payload
+		tecl_res2 = self._check_tecl(te_payload, 1) # Normal payload
 
-		# Next lets test CLTE
+		# --- CLTE TEST ---
 		pretty_print(name, "Checking CLTE...")
-		start_time = time.time()
-		clte_res = self._check_clte(te_payload, 0)
-		clte_time = time.time()-start_time
+		clte_res = self._check_clte(te_payload, 0) # Attack payload
+		clte_res2 = self._check_clte(te_payload, 1) # Normal payload
 
-		if (clte_res[0] == 1):
-			# Potential CLTE found
-			# Lets check the edge case to be sure
-			clte_res2 = self._check_clte(te_payload, 1)
-			if clte_res2[0] == 0:
-				self._attempts += 1
-				if (self._attempts < 3):
-					return self._create_exec_test(name, te_payload)
-				else:
-					dismsg = Fore.RED + "Potential CLTE Issue Found" + Fore.MAGENTA + " - " + Fore.CYAN + self._method + Fore.MAGENTA + " @ " + Fore.CYAN + ["http://","https://",][self.ssl_flag]+ self._host + self._endpoint + Fore.MAGENTA + " - " + Fore.CYAN + self._configfile.split('/')[-1] + "\n"
-					pretty_print(name, dismsg)
-					
-					# Write payload out to file
-					write_payload(self._host, clte_res[2], "CLTE")
-					self._attempts = 0
-					return True
+		found_vuln = False
 
-			else:
-				# No edge behavior found
-				dismsg = Fore.YELLOW + "CLTE TIMEOUT ON BOTH LENGTH 4 AND 11" + ["\n", ""][self._quiet]
+		# --- ANALYSIS ---
+		# 1. Timeout-based CLTE
+		if clte_res[0] == 1 and clte_res2[0] == 0:
+			dismsg = Fore.RED + "Potential CLTE Issue Found (Timeout)" + Fore.MAGENTA + " - " + Fore.CYAN + self._method + Fore.MAGENTA + " @ " + Fore.CYAN + ["http://","https://",][self.ssl_flag]+ self._host + self._endpoint + "\n"
+			pretty_print(name, dismsg)
+			write_payload(self._host, clte_res[2], "CLTE-Timeout")
+			found_vuln = True
+
+		# 2. Timeout-based TECL
+		elif tecl_res[0] == 1 and tecl_res2[0] == 0:
+			dismsg = Fore.RED + "Potential TECL Issue Found (Timeout)" + Fore.MAGENTA + " - " + Fore.CYAN + self._method + Fore.MAGENTA + " @ " + Fore.CYAN + ["http://","https://",][self.ssl_flag]+ self._host + self._endpoint + "\n"
+			pretty_print(name, dismsg)
+			write_payload(self._host, tecl_res[2], "TECL-Timeout")
+			found_vuln = True
+
+		# 3. Differential CLTE
+		elif clte_res[0] == 0 and clte_res2[0] == 0:
+			status1 = get_status_code(clte_res[1])
+			status2 = get_status_code(clte_res2[1])
+			if status1 != status2:
+				dismsg = Fore.YELLOW + "Potential CLTE Issue Found (Diff: %s vs %s)" % (status1, status2) + Fore.MAGENTA + " @ " + Fore.CYAN + self._url + "\n"
 				pretty_print(name, dismsg)
+				write_payload(self._host, clte_res[2], "CLTE-Diff")
+				found_vuln = True
 
-		elif (tecl_res[0] == 1):
-			# Potential TECL found
-			# Lets check the edge case to be sure
-			tecl_res2 = self._check_tecl(te_payload, 1)
-			if tecl_res2[0] == 0:
-				self._attempts += 1
-				if (self._attempts < 3):
-					return self._create_exec_test(name, te_payload)
-				else:
-					#print (str(tecl_res2[2]))
-					#print (tecl_res2[1])
-					dismsg = Fore.RED + "Potential TECL Issue Found" + Fore.MAGENTA + " - " + Fore.CYAN + self._method + Fore.MAGENTA + " @ " + Fore.CYAN + ["http://","https://",][self.ssl_flag]+ self._host + self._endpoint + Fore.MAGENTA + " - " + Fore.CYAN + self._configfile.split('/')[-1] + "\n"
-					pretty_print(name, dismsg)
-					
-					# Write payload out to file
-					write_payload(self._host, tecl_res[2], "TECL")
-					self._attempts = 0
-					return True
-			else:
-				# No edge behavior found
-				dismsg = Fore.YELLOW + "TECL TIMEOUT ON BOTH LENGTH 6 AND 5" + ["\n", ""][self._quiet]
+		# 4. Differential TECL
+		elif tecl_res[0] == 0 and tecl_res2[0] == 0:
+			status1 = get_status_code(tecl_res[1])
+			status2 = get_status_code(tecl_res2[1])
+			if status1 != status2:
+				dismsg = Fore.YELLOW + "Potential TECL Issue Found (Diff: %s vs %s)" % (status1, status2) + Fore.MAGENTA + " @ " + Fore.CYAN + self._url + "\n"
 				pretty_print(name, dismsg)
+				write_payload(self._host, tecl_res[2], "TECL-Diff")
+				found_vuln = True
 
-
-		#elif ((tecl_res[0] == 1) and (clte_res[0] == 1)):
-		#	# Both types of payloads not supported
-		#	dismsg = Fore.YELLOW + "NOT SUPPORTED" + ["\n", ""][self._quiet]
-		#	pretty_print(name, dismsg)
 		elif ((tecl_res[0] == -1) or (clte_res[0] == -1)):
-			# ERROR
 			dismsg = Fore.YELLOW + "SOCKET ERROR" + ["\n", ""][self._quiet]
 			pretty_print(name, dismsg)
 
-		elif ((tecl_res[0] == 0) and (clte_res[0] == 0)):
-			# No Desync Found
-			tecl_msg = (Fore.MAGENTA + " (TECL: " + Fore.CYAN +"%.2f" + Fore.MAGENTA + " - " + \
-			Fore.CYAN +"%s" + Fore.MAGENTA + ")") % (tecl_time, tecl_res[1][9:9+3])
-
-			clte_msg = (Fore.MAGENTA + " (CLTE: " + Fore.CYAN +"%.2f" + Fore.MAGENTA + " - " + \
-			Fore.CYAN +"%s" + Fore.MAGENTA + ")") % (clte_time, clte_res[1][9:9+3])
-
-			dismsg = Fore.GREEN + "OK" + tecl_msg + clte_msg + ["\n", ""][self._quiet]
+		elif not found_vuln:
+			dismsg = Fore.GREEN + "OK" + ["\n", ""][self._quiet]
 			pretty_print(name, dismsg)
 
-		elif ((tecl_res[0] == 2) or (clte_res[0] == 2)):
-			# Disconnected
-			dismsg = Fore.YELLOW + "DISCONNECTED" + ["\n", ""][self._quiet]
-			pretty_print(name, dismsg)
-			
-		self._attempts = 0
-		return False
+		return found_vuln
+
 
 def process_uri(uri):
 	u = urlparse(uri)
@@ -363,7 +380,7 @@ def print_info(msg, file_handle=None):
 	if file_handle is not None:
 		file_handle.write(plaintext+"\n")
 
-if __name__ == "__main__":
+def main():
 	global NOCOLOR
 	if sys.version_info < (3, 0):
 		print("Error: Smuggler requires Python 3.x")
@@ -385,7 +402,7 @@ if __name__ == "__main__":
 	if os.name == 'nt':
 		NOCOLOR = True
 
-	Version = "v1.1"
+	Version = "v1.2" # Updated version
 	banner(Version)
 
 	if sys.version_info < (3, 0):
@@ -435,11 +452,13 @@ if __name__ == "__main__":
 		print_info("Method     : %s"%(Fore.CYAN + method), FileHandle)
 		print_info("Endpoint   : %s"%(Fore.CYAN + endpoint), FileHandle)
 		print_info("Configfile : %s"%(Fore.CYAN + configfile), FileHandle)
-		print_info("Timeout    : %s"%(Fore.CYAN + str(float(Args.timeout)) + Fore.MAGENTA + " seconds"), FileHandle)
 
-		sm = Desyncr(configfile, host, port, url=server[0], method=method, endpoint=endpoint, SSLFlag=SSLFlagval, logh=FileHandle, smargs=Args)
+		sm = Desyncr(configfile, host, port, url=server[0], method=method, endpoint=endpoint, SSLFlag=SSLFlagval, logh=FileHandle, vhost=Args.vhost, timeout=float(Args.timeout), quiet=Args.quiet, exit_early=Args.exit_early, nocolor=NOCOLOR)
 		sm.run()
 
 
 	if FileHandle is not None:
 		FileHandle.close()
+
+if __name__ == "__main__":
+	main()
